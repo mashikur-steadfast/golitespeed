@@ -1,0 +1,54 @@
+server:
+  name: GoLiteSpeed
+  listen:
+    - ":8080"
+  protocols:
+    http1: true
+    http2: true
+    http3: false
+  tls:
+    enabled: false
+
+php:
+  enabled: true
+  handler: lsapi
+  default_version: "8.3"
+  timeout_seconds: 30
+  pool_size: 32 # Maximum connections per LSAPI socket; match the lsphp worker count.
+  versions:
+    "8.2":
+      socket: "/run/lsphp/lsphp8.2.sock"
+    "8.3":
+      socket: "/run/lsphp/lsphp8.3.sock"
+    "8.4":
+      socket: "/run/lsphp/lsphp8.4.sock"
+
+vhosts:
+  - domain: "localhost"
+    aliases:
+      - "127.0.0.1"
+    root: "./www/default"
+    php_version: "8.3"
+    enabled: true
+
+cache:
+  enabled: true
+  storage: disk
+  directory: "./data/cache"
+  ttl_seconds: 60
+  bypass_cookies:
+    - "wordpress_logged_in_"
+    - "woocommerce_cart_hash"
+    - "PHPSESSID"
+
+compression:
+  gzip: true
+  brotli: false
+
+logging:
+  level: info
+
+admin:
+  enabled: true
+  listen: ":7080"
+  dist_dir: "admin/dashboard/dist"

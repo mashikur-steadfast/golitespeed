@@ -151,12 +151,13 @@ func (s *Server) handleDomains(w http.ResponseWriter, r *http.Request) {
 		})
 	case http.MethodPost:
 		var req struct {
-			Domain     string   `json:"domain"`
-			Aliases    []string `json:"aliases"`
-			Root       string   `json:"root"`
-			PHPVersion string   `json:"php_version"`
-			PHPSocket  string   `json:"php_socket"`
-			Enabled    *bool    `json:"enabled"`
+			Domain      string                    `json:"domain"`
+			Aliases     []string                  `json:"aliases"`
+			Root        string                    `json:"root"`
+			PHPVersion  string                    `json:"php_version"`
+			PHPSocket   string                    `json:"php_socket"`
+			ProxyRoutes []config.ProxyRouteConfig `json:"proxy_routes"`
+			Enabled     *bool                     `json:"enabled"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid JSON payload")
@@ -182,13 +183,14 @@ func (s *Server) handleDomains(w http.ResponseWriter, r *http.Request) {
 			enabled = *req.Enabled
 		}
 		site := &vhost.Site{
-			Domain:     req.Domain,
-			Aliases:    req.Aliases,
-			Root:       req.Root,
-			PHPVersion: ver,
-			PHPSocket:  sock,
-			IndexFiles: []string{"index.php", "index.html"},
-			Enabled:    enabled,
+			Domain:      req.Domain,
+			Aliases:     req.Aliases,
+			Root:        req.Root,
+			PHPVersion:  ver,
+			PHPSocket:   sock,
+			IndexFiles:  []string{"index.php", "index.html"},
+			ProxyRoutes: req.ProxyRoutes,
+			Enabled:     enabled,
 		}
 		s.vhosts.Add(site)
 		writeJSON(w, http.StatusCreated, site)

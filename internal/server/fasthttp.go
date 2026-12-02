@@ -44,12 +44,19 @@ func b2s(b []byte) string {
 
 func (s *Server) initFastHTTP() {
 	s.fastFallback = fasthttpadaptor.NewFastHTTPHandler(s)
+	if s.autocertMgr != nil {
+		s.fastACME = fasthttpadaptor.NewFastHTTPHandler(s.autocertMgr.HTTPHandler(nil))
+	}
 	// Relative document roots are relative to the server's working directory.
 	// Resolve that directory once rather than calling Getwd for each script.
 	s.fastCWD, _ = os.Getwd()
 }
 
 func (s *Server) handleFastHTTP(ctx *fasthttp.RequestCtx) {
+	if s.fastACME != nil && bytes.HasPrefix(ctx.Path(), []byte("/.well-known/acme-challenge/")) {
+		s.fastACME(ctx)
+		return
+	}
 	if s.guard.Enabled() {
 		if allowed, reason := s.guard.Allow(ctx.RemoteIP().String()); !allowed {
 			s.metrics.IncRequest(0)
@@ -74,7 +81,9 @@ func (s *Server) handleFastHTTP(ctx *fasthttp.RequestCtx) {
 	site := s.vhosts.Resolve(b2s(host))
 	if site == nil || !site.Enabled {
 		s.metrics.IncRequest(0)
-		ctx.Error("Virtual host not found", http.StatusNotFound)
+		ctx.SetStatusCode(http.StatusNotFound)
+		ctx.SetContentType("text/html; charset=utf-8")
+		ctx.SetBodyString(vhostErrorHTML(b2s(host), site != nil && !site.Enabled))
 		return
 	}
 
@@ -86,6 +95,13 @@ func (s *Server) handleFastHTTP(ctx *fasthttp.RequestCtx) {
 		if bytes.Contains(pathBytes, hdrPathDots) {
 			s.metrics.IncRequest(0)
 			ctx.Error("Forbidden", http.StatusForbidden)
+			return
+		}
+	}
+
+	if len(site.ProxyRoutes) > 0 {
+		if _, ok := site.MatchProxy(b2s(ctx.Path())); ok {
+			s.fastFallback(ctx)
 			return
 		}
 	}

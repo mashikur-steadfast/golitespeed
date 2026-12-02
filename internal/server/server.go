@@ -6,6 +6,8 @@ import (
 	"crypto/tls"
 	"errors"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,6 +17,8 @@ import (
 
 	"github.com/quic-go/quic-go/http3"
 	"github.com/valyala/fasthttp"
+	"golang.org/x/crypto/acme"
+	"golang.org/x/crypto/acme/autocert"
 
 	"golitespeed/internal/cache"
 	"golitespeed/internal/compression"
@@ -56,8 +60,11 @@ type Server struct {
 	h3Servers    []*http3.Server
 	fastServers  []*fasthttp.Server
 	fastFallback fasthttp.RequestHandler
+	fastACME     fasthttp.RequestHandler
+	autocertMgr  *autocert.Manager
 	fastCWD      string
 	phpPaths     sync.Map // phpStatKey -> *phpStatEntry
+	proxies      sync.Map // target string -> *httputil.ReverseProxy
 	serverHdr    []string
 }
 
@@ -86,14 +93,38 @@ func New(
 		logger:    logger,
 		serverHdr: []string{cfg.Server.Name},
 	}
+	if cfg.Server.TLS.AutoSSL.Enabled {
+		cacheDir := cfg.Server.TLS.AutoSSL.CacheDir
+		if cacheDir == "" {
+			cacheDir = "./data/certs"
+		}
+		_ = os.MkdirAll(cacheDir, 0700)
+		mgr := &autocert.Manager{
+			Prompt: autocert.AcceptTOS,
+			Email:  cfg.Server.TLS.AutoSSL.Email,
+			Cache:  autocert.DirCache(cacheDir),
+			HostPolicy: func(_ context.Context, host string) error {
+				site := s.vhosts.Resolve(host)
+				if site == nil || !site.Enabled {
+					return errors.New("autocert: host not configured")
+				}
+				return nil
+			},
+		}
+		if cfg.Server.TLS.AutoSSL.Staging {
+			mgr.Client = &acme.Client{DirectoryURL: "https://acme-staging-v02.api.letsencrypt.org/directory"}
+		}
+		s.autocertMgr = mgr
+	}
 	s.initFastHTTP()
 	return s
 }
 
 // Start launches HTTP/HTTPS listeners defined in config.
 func (s *Server) Start() error {
+	autoSSL := s.cfg.Server.TLS.AutoSSL.Enabled && s.autocertMgr != nil
 	for _, addr := range s.cfg.Server.Listen {
-		if !s.cfg.Server.TLS.Enabled {
+		if !s.cfg.Server.TLS.Enabled || autoSSL {
 			fsrv := &fasthttp.Server{
 				Handler:            s.handleFastHTTP,
 				Name:               s.cfg.Server.Name,
@@ -106,19 +137,35 @@ func (s *Server) Start() error {
 			}
 			s.fastServers = append(s.fastServers, fsrv)
 			go func(listenAddr string, srv *fasthttp.Server) {
-				s.logger.Slog.Info("listening (fasthttp)", "addr", listenAddr, "tls", false)
+				s.logger.Slog.Info("listening (fasthttp)", "addr", listenAddr, "tls", false, "autossl", autoSSL)
 				if err := srv.ListenAndServe(listenAddr); err != nil {
 					s.logger.Slog.Error("fasthttp listener stopped", "addr", listenAddr, "error", err)
 				}
 			}(addr, fsrv)
-			continue
+			if !autoSSL {
+				continue
+			}
 		}
 
-		tlsCfg := &tls.Config{
-			MinVersion: tls.VersionTLS12,
+		httpsAddr := addr
+		if autoSSL {
+			httpsAddr = s.cfg.Server.TLS.HTTPSListen
+			if httpsAddr == "" {
+				httpsAddr = ":443"
+			}
+		}
+
+		var tlsCfg *tls.Config
+		if autoSSL {
+			tlsCfg = s.autocertMgr.TLSConfig()
+			tlsCfg.MinVersion = tls.VersionTLS12
+		} else {
+			tlsCfg = &tls.Config{
+				MinVersion: tls.VersionTLS12,
+			}
 		}
 		srv := &http.Server{
-			Addr:              addr,
+			Addr:              httpsAddr,
 			Handler:           s,
 			TLSConfig:         tlsCfg,
 			ReadHeaderTimeout: 10 * time.Second,
@@ -126,27 +173,35 @@ func (s *Server) Start() error {
 		}
 		s.servers = append(s.servers, srv)
 
-		go func(httpSrv *http.Server) {
-			s.logger.Slog.Info("listening", "addr", httpSrv.Addr, "tls", true, "http2", s.cfg.Server.Protocols.HTTP2)
-			err := httpSrv.ListenAndServeTLS(s.cfg.Server.TLS.CertFile, s.cfg.Server.TLS.KeyFile)
+		go func(httpSrv *http.Server, useAutoSSL bool) {
+			s.logger.Slog.Info("listening", "addr", httpSrv.Addr, "tls", true, "autossl", useAutoSSL, "http2", s.cfg.Server.Protocols.HTTP2)
+			certFile, keyFile := s.cfg.Server.TLS.CertFile, s.cfg.Server.TLS.KeyFile
+			if useAutoSSL {
+				certFile, keyFile = "", ""
+			}
+			err := httpSrv.ListenAndServeTLS(certFile, keyFile)
 			if err != nil && !errors.Is(err, http.ErrServerClosed) {
 				s.logger.Slog.Error("listener stopped", "addr", httpSrv.Addr, "error", err)
 			}
-		}(srv)
+		}(srv, autoSSL)
 
 		if s.cfg.Server.Protocols.HTTP3 {
 			h3Srv := &http3.Server{
-				Addr:      addr,
+				Addr:      httpsAddr,
 				Handler:   s,
 				TLSConfig: http3.ConfigureTLSConfig(tlsCfg),
 			}
 			s.h3Servers = append(s.h3Servers, h3Srv)
-			go func(qSrv *http3.Server) {
+			go func(qSrv *http3.Server, useAutoSSL bool) {
 				s.logger.Slog.Info("listening (http3/quic)", "addr", qSrv.Addr)
-				if err := qSrv.ListenAndServeTLS(s.cfg.Server.TLS.CertFile, s.cfg.Server.TLS.KeyFile); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				certFile, keyFile := s.cfg.Server.TLS.CertFile, s.cfg.Server.TLS.KeyFile
+				if useAutoSSL {
+					certFile, keyFile = "", ""
+				}
+				if err := qSrv.ListenAndServeTLS(certFile, keyFile); err != nil && !errors.Is(err, http.ErrServerClosed) {
 					s.logger.Slog.Error("http3 listener stopped", "addr", qSrv.Addr, "error", err)
 				}
-			}(h3Srv)
+			}(h3Srv, autoSSL)
 		}
 	}
 	return nil
@@ -197,7 +252,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if site == nil || !site.Enabled {
 		s.metrics.DecActive()
 		s.metrics.IncRequest(0)
-		http.Error(w, "Virtual host not found", http.StatusNotFound)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(vhostErrorHTML(r.Host, site != nil && !site.Enabled)))
 		return
 	}
 
@@ -206,6 +263,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.metrics.DecActive()
 		s.metrics.IncRequest(0)
 		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+
+	// 1b. Reverse proxy routes (Node.js / Python / Go web applications)
+	if target, ok := site.MatchProxy(r.URL.Path); ok {
+		s.serveProxy(w, r, target, start)
 		return
 	}
 
@@ -495,4 +558,58 @@ func (b *bufferedResponse) reset() {
 	clear(b.header)
 	b.status = http.StatusOK
 	b.body.Reset()
+}
+
+func (s *Server) serveProxy(w http.ResponseWriter, r *http.Request, target string, start time.Time) {
+	defer s.metrics.DecActive()
+	var proxy *httputil.ReverseProxy
+	if v, ok := s.proxies.Load(target); ok {
+		proxy = v.(*httputil.ReverseProxy)
+	} else {
+		u, err := url.Parse(target)
+		if err != nil {
+			s.metrics.IncRequest(0)
+			http.Error(w, "Invalid upstream target", http.StatusBadGateway)
+			return
+		}
+		p := httputil.NewSingleHostReverseProxy(u)
+		origDirector := p.Director
+		p.Director = func(req *http.Request) {
+			origDirector(req)
+			if req.Header.Get("X-Forwarded-Host") == "" {
+				req.Header.Set("X-Forwarded-Host", r.Host)
+			}
+			if req.Header.Get("X-Forwarded-Proto") == "" {
+				if r.TLS != nil {
+					req.Header.Set("X-Forwarded-Proto", "https")
+				} else {
+					req.Header.Set("X-Forwarded-Proto", "http")
+				}
+			}
+		}
+		p.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, err error) {
+			rw.Header().Set("Content-Type", "text/html; charset=utf-8")
+			rw.WriteHeader(http.StatusBadGateway)
+			_, _ = rw.Write([]byte("<!DOCTYPE html><html><body style='font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:48px;text-align:center'><h1>502 Bad Gateway</h1><p>Application upstream (" + target + ") is not responding.</p></body></html>"))
+		}
+		actual, _ := s.proxies.LoadOrStore(target, p)
+		proxy = actual.(*httputil.ReverseProxy)
+	}
+
+	cw := &captureWriter{ResponseWriter: w, status: http.StatusOK}
+	proxy.ServeHTTP(cw, r)
+	s.metrics.IncRequest(cw.bytes)
+	if s.logger.AccessEnabled {
+		s.logger.RecordAccess(logging.AccessEntry{
+			Timestamp:  start,
+			Method:     r.Method,
+			Host:       r.Host,
+			Path:       r.URL.Path,
+			Status:     cw.status,
+			DurationMs: float64(time.Since(start).Microseconds()) / 1000.0,
+			Bytes:      cw.bytes,
+			Cache:      "PROXY",
+			RemoteAddr: r.RemoteAddr,
+		})
+	}
 }

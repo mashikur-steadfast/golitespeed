@@ -33,9 +33,18 @@ type ProtocolsConfig struct {
 }
 
 type TLSConfig struct {
+	Enabled    bool          `yaml:"enabled" json:"enabled"`
+	CertFile   string        `yaml:"cert_file" json:"cert_file"`
+	KeyFile    string        `yaml:"key_file" json:"key_file"`
+	HTTPSListen string       `yaml:"https_listen" json:"https_listen"`
+	AutoSSL    AutoSSLConfig `yaml:"autossl" json:"autossl"`
+}
+
+type AutoSSLConfig struct {
 	Enabled  bool   `yaml:"enabled" json:"enabled"`
-	CertFile string `yaml:"cert_file" json:"cert_file"`
-	KeyFile  string `yaml:"key_file" json:"key_file"`
+	Email    string `yaml:"email" json:"email"`
+	CacheDir string `yaml:"cache_dir" json:"cache_dir"`
+	Staging  bool   `yaml:"staging" json:"staging"`
 }
 
 type PHPConfig struct {
@@ -54,19 +63,25 @@ type PHPVersion struct {
 	MaxIdleSecs int    `yaml:"max_idle_seconds" json:"max_idle_seconds"`
 }
 
+type ProxyRouteConfig struct {
+	PathPrefix string `yaml:"path_prefix" json:"path_prefix"`
+	Target     string `yaml:"target" json:"target"`
+}
+
 type VHostConfig struct {
-	Domain     string   `yaml:"domain" json:"domain"`
-	Aliases    []string `yaml:"aliases" json:"aliases"`
-	Root       string   `yaml:"root" json:"root"`
-	PHPVersion string   `yaml:"php_version" json:"php_version"`
-	PHPSocket  string   `yaml:"php_socket" json:"php_socket"`
-	IndexFiles []string `yaml:"index_files" json:"index_files"`
-	UID        uint32   `yaml:"uid" json:"uid"`
-	GID        uint32   `yaml:"gid" json:"gid"`
-	MemoryMB   int      `yaml:"memory_mb" json:"memory_mb"`
-	CPUPercent int      `yaml:"cpu_percent" json:"cpu_percent"`
-	PIDsMax    int      `yaml:"pids_max" json:"pids_max"`
-	Enabled    bool     `yaml:"enabled" json:"enabled"`
+	Domain      string             `yaml:"domain" json:"domain"`
+	Aliases     []string           `yaml:"aliases" json:"aliases"`
+	Root        string             `yaml:"root" json:"root"`
+	PHPVersion  string             `yaml:"php_version" json:"php_version"`
+	PHPSocket   string             `yaml:"php_socket" json:"php_socket"`
+	IndexFiles  []string           `yaml:"index_files" json:"index_files"`
+	ProxyRoutes []ProxyRouteConfig `yaml:"proxy_routes,omitempty" json:"proxy_routes,omitempty"`
+	UID         uint32             `yaml:"uid" json:"uid"`
+	GID         uint32             `yaml:"gid" json:"gid"`
+	MemoryMB    int                `yaml:"memory_mb" json:"memory_mb"`
+	CPUPercent  int                `yaml:"cpu_percent" json:"cpu_percent"`
+	PIDsMax     int                `yaml:"pids_max" json:"pids_max"`
+	Enabled     bool               `yaml:"enabled" json:"enabled"`
 }
 
 type SecurityConfig struct {
@@ -172,8 +187,8 @@ func (c *Config) Validate() error {
 	if len(c.Server.Listen) == 0 {
 		return fmt.Errorf("server.listen must not be empty")
 	}
-	if c.Server.TLS.Enabled && (c.Server.TLS.CertFile == "" || c.Server.TLS.KeyFile == "") {
-		return fmt.Errorf("server.tls.cert_file and key_file are required when tls is enabled")
+	if c.Server.TLS.Enabled && !c.Server.TLS.AutoSSL.Enabled && (c.Server.TLS.CertFile == "" || c.Server.TLS.KeyFile == "") {
+		return fmt.Errorf("server.tls.cert_file and key_file are required when tls is enabled without autossl")
 	}
 	if c.PHP.TimeoutSeconds <= 0 {
 		c.PHP.TimeoutSeconds = 30

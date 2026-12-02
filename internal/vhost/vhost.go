@@ -11,13 +11,48 @@ import (
 
 // Site represents a configured virtual host.
 type Site struct {
-	Domain     string   `json:"domain"`
-	Aliases    []string `json:"aliases"`
-	Root       string   `json:"root"`
-	PHPVersion string   `json:"php_version"`
-	PHPSocket  string   `json:"php_socket"`
-	IndexFiles []string `json:"index_files"`
-	Enabled    bool     `json:"enabled"`
+	Domain      string                    `json:"domain"`
+	Aliases     []string                  `json:"aliases"`
+	Root        string                    `json:"root"`
+	PHPVersion  string                    `json:"php_version"`
+	PHPSocket   string                    `json:"php_socket"`
+	IndexFiles  []string                  `json:"index_files"`
+	ProxyRoutes []config.ProxyRouteConfig `json:"proxy_routes,omitempty"`
+	Enabled     bool                      `json:"enabled"`
+}
+
+// MatchProxy returns the upstream target URL for the longest matching path prefix.
+func (s *Site) MatchProxy(reqPath string) (string, bool) {
+	if s == nil || len(s.ProxyRoutes) == 0 {
+		return "", false
+	}
+	var bestTarget string
+	bestLen := -1
+	for _, pr := range s.ProxyRoutes {
+		prefix := strings.TrimSpace(pr.PathPrefix)
+		target := strings.TrimSpace(pr.Target)
+		if target == "" {
+			continue
+		}
+		if prefix == "" || prefix == "/" {
+			if 1 > bestLen {
+				bestLen = 1
+				bestTarget = target
+			}
+			continue
+		}
+		if !strings.HasPrefix(prefix, "/") {
+			prefix = "/" + prefix
+		}
+		prefix = strings.TrimRight(prefix, "/")
+		if reqPath == prefix || strings.HasPrefix(reqPath, prefix+"/") {
+			if len(prefix) > bestLen {
+				bestLen = len(prefix)
+				bestTarget = target
+			}
+		}
+	}
+	return bestTarget, bestLen >= 0
 }
 
 type vhostTable struct {
@@ -81,13 +116,14 @@ func siteFromConfig(vc config.VHostConfig, phpCfg config.PHPConfig) *Site {
 		idx = []string{"index.php", "index.html"}
 	}
 	return &Site{
-		Domain:     strings.ToLower(vc.Domain),
-		Aliases:    vc.Aliases,
-		Root:       vc.Root,
-		PHPVersion: ver,
-		PHPSocket:  sock,
-		IndexFiles: idx,
-		Enabled:    vc.Enabled,
+		Domain:      strings.ToLower(vc.Domain),
+		Aliases:     vc.Aliases,
+		Root:        vc.Root,
+		PHPVersion:  ver,
+		PHPSocket:   sock,
+		IndexFiles:  idx,
+		ProxyRoutes: vc.ProxyRoutes,
+		Enabled:     vc.Enabled,
 	}
 }
 
